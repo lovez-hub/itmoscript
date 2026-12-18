@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <ctime>
 #include <functional>
@@ -51,10 +53,10 @@ std::string value_to_string(const Value& value) {
             if (d == std::floor(d) && std::abs(d) < 1e15) {
               return std::to_string(static_cast<long long>(d));
             }
-            std::string result = std::to_string(d);
-            result.erase(result.find_last_not_of('0') + 1, std::string::npos);
-            result.erase(result.find_last_not_of('.') + 1, std::string::npos);
-            return result;
+            char buffer[64];
+            auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), d);
+            if (error != std::errc{}) throw RuntimeError("Invalid number", 0);
+            return std::string(buffer, end);
           },
           [](const std::string& s) { return s; },
           [](const ListType& list) {
@@ -127,6 +129,32 @@ bool is_truthy(const Value& value) {
                     value);
 }
 
+static int checkedInteger(double value) {
+  if (!std::isfinite(value) || std::trunc(value) != value ||
+      value < std::numeric_limits<int>::min() ||
+      value > std::numeric_limits<int>::max()) {
+    throw RuntimeError("Expected an integer in range", 0);
+  }
+  return static_cast<int>(value);
+}
+
+template <typename Sequence>
+static ValuePtr repeat(const Sequence& items, double count) {
+  Sequence result;
+  if (items.empty() || count <= 0) return std::make_shared<Value>(result);
+  const int copies = checkedInteger(std::floor(count));
+  const auto extra = static_cast<size_t>(items.size() * (count - copies));
+  if (static_cast<size_t>(copies) > (result.max_size() - extra) / items.size()) {
+    throw RuntimeError("Result is too large", 0);
+  }
+  result.reserve(items.size() * copies + extra);
+  for (int i = 0; i < copies; ++i) {
+    result.insert(result.end(), items.begin(), items.end());
+  }
+  result.insert(result.end(), items.begin(), items.begin() + extra);
+  return std::make_shared<Value>(std::move(result));
+}
+
 ValuePtr binary_operation(const Value& left, const Token& operator_,
                           const Value& right) {
   switch (operator_.type) {
@@ -177,38 +205,13 @@ ValuePtr binary_operation(const Value& left, const Token& operator_,
                      return std::make_shared<Value>(a * b);
                    },
                    [&](const std::string& s, double n) -> ValuePtr {
-                     if (n < 0) return std::make_shared<Value>(std::string(""));
-                     std::string result;
-                     result.reserve(
-                         static_cast<size_t>(s.length() * std::max(0.0, n)));
-
-                     int times = static_cast<int>(n);
-                     double fraction = n - times;
-
-                     for (int i = 0; i < times; ++i) {
-                       result += s;
-                     }
-                     if (fraction > 0) {
-                       int partial_len =
-                           static_cast<int>(s.length() * fraction);
-                       result += s.substr(0, partial_len);
-                     }
-                     return std::make_shared<Value>(result);
+                     return repeat(s, n);
                    },
                    [&](double n, const std::string& s) -> ValuePtr {
                      return binary_operation(Value(s), operator_, Value(n));
                    },
                    [](const ListType& list, double n) -> ValuePtr {
-                     if (n < 0) return std::make_shared<Value>(ListType{});
-                     ListType result;
-
-                     int times = static_cast<int>(n);
-                     result.reserve(list.size() * times);
-
-                     for (int i = 0; i < times; ++i) {
-                       result.insert(result.end(), list.begin(), list.end());
-                     }
-                     return std::make_shared<Value>(result);
+                     return repeat(list, n);
                    },
                    [&](double n, const ListType& list) -> ValuePtr {
                      return binary_operation(Value(list), operator_, Value(n));
@@ -223,7 +226,7 @@ ValuePtr binary_operation(const Value& left, const Token& operator_,
     case TokenType::SLASH:
       return std::visit(
           overload{[&](double a, double b) -> ValuePtr {
-                     if (std::abs(b) < 1e-9) {
+                     if (b == 0) {
                        throw RuntimeError("Division by zero", operator_.line);
                      }
                      return std::make_shared<Value>(a / b);
@@ -238,7 +241,7 @@ ValuePtr binary_operation(const Value& left, const Token& operator_,
     case TokenType::PERCENT:
       return std::visit(
           overload{[&](double a, double b) -> ValuePtr {
-                     if (std::abs(b) < 1e-9) {
+                     if (b == 0) {
                        throw RuntimeError("Modulo by zero", operator_.line);
                      }
                      return std::make_shared<Value>(std::fmod(a, b));
@@ -343,9 +346,11 @@ Token::Token(TokenType type, const std::string& lexeme,
              const std::string& value, int line)
     : type(type), lexeme(lexeme), string_value(value), line(line) {}
 
-Environment::Environment() : enclosing(nullptr) {}
+Environment::Environment() : state(std::make_shared<ExecutionState>()) {}
 
-Environment::Environment(EnvironmentPtr enclosing) : enclosing(enclosing) {}
+Environment::Environment(EnvironmentPtr enclosing)
+    : enclosing(enclosing),
+      state(enclosing ? enclosing->state : std::make_shared<ExecutionState>()) {}
 
 void Environment::define(const std::string& name, ValuePtr value) {
   values[name] = value;
@@ -507,7 +512,9 @@ class For : public AST {
     };
 
     try {
-      std::visit(overload{[&](const ListType& list) { iterateOverValue(list); },
+      std::visit(overload{[&](const ListType& list) {
+                            iterateOverValue(ListType(list));
+                          },
                           [&](const std::string& str) {
                             std::vector<ValuePtr> chars;
                             chars.reserve(str.length());
@@ -546,14 +553,14 @@ class Return : public AST {
 
 class Break : public AST {
  public:
-  ValuePtr evaluate(EnvironmentPtr env) const override {
+  ValuePtr evaluate(EnvironmentPtr) const override {
     throw BreakException();
   }
 };
 
 class Continue : public AST {
  public:
-  ValuePtr evaluate(EnvironmentPtr env) const override {
+  ValuePtr evaluate(EnvironmentPtr) const override {
     throw ContinueException();
   }
 };
@@ -594,7 +601,7 @@ class Index : public AST {
                    }
 
                    double idx = std::get<double>(*indexValue);
-                   int intIdx = static_cast<int>(idx);
+                   int intIdx = checkedInteger(idx);
 
                    if (intIdx < 0) {
                      intIdx += str.length();
@@ -612,7 +619,7 @@ class Index : public AST {
                    }
 
                    double idx = std::get<double>(*indexValue);
-                   int intIdx = static_cast<int>(idx);
+                   int intIdx = checkedInteger(idx);
 
                    if (intIdx < 0) {
                      intIdx += list.size();
@@ -651,7 +658,7 @@ class Slice : public AST {
         throw RuntimeError("Slice indices must be numbers", 0);
       }
 
-      int idx = static_cast<int>(std::get<double>(*indexValue));
+      int idx = checkedInteger(std::get<double>(*indexValue));
       if (idx < 0) idx += size;
       return std::max(0, std::min(idx, size));
     };
@@ -693,7 +700,7 @@ class Literal : public AST {
  public:
   ValuePtr value;
   Literal(ValuePtr value) : value(value) {}
-  ValuePtr evaluate(EnvironmentPtr env) const override { return value; }
+  ValuePtr evaluate(EnvironmentPtr) const override { return value; }
 };
 
 class Variable : public AST {
@@ -763,8 +770,13 @@ class Function : public AST {
       : parameters(std::move(parameters)), body(body), closure(closure) {}
 
   ValuePtr evaluate(EnvironmentPtr env) const override {
-    return std::make_shared<Value>(
-        std::make_shared<FunctionValue>(parameters, body, env));
+    auto function = std::make_shared<FunctionValue>(parameters, body, env);
+    auto& closures = env->state->closures;
+    if (closures.size() == closures.capacity()) {
+      std::erase_if(closures, [](const auto& entry) { return entry.expired(); });
+    }
+    closures.push_back(function);
+    return std::make_shared<Value>(std::move(function));
   }
 
   virtual ValuePtr call(const std::vector<ValuePtr>& arguments) const {
@@ -920,6 +932,22 @@ ValuePtr Call::evaluate(EnvironmentPtr env) const {
 
   return std::visit(
       overload{[&](const std::shared_ptr<FunctionValue>& func) -> ValuePtr {
+                 if (func->is_native) {
+                   if (env->state->output) {
+                     return func->native_func(arguments, *env->state->output);
+                   }
+                   return func->call(arguments);
+                 }
+                 auto& frames = env->state->frames;
+                 if (frames.size() >= 256) {
+                   throw RuntimeError("Maximum call depth exceeded", line);
+                 }
+                 auto variable = std::dynamic_pointer_cast<Variable>(callee);
+                 frames.push_back(variable ? variable->name : "<function>");
+                 struct CallScope {
+                   std::vector<std::string>& frames;
+                   ~CallScope() { frames.pop_back(); }
+                 } scope{frames};
                  return func->call(arguments);
                },
                [&](const auto&) -> ValuePtr {
@@ -1064,20 +1092,33 @@ void Lexer::string() {
 }
 
 void Lexer::number() {
-  while (std::isdigit(peek())) advance();
+  while (std::isdigit(static_cast<unsigned char>(peek()))) advance();
 
-  if (peek() == '.' && std::isdigit(peekNext())) {
+  if (peek() == '.' && std::isdigit(static_cast<unsigned char>(peekNext()))) {
     advance();
-    while (std::isdigit(peek())) advance();
+    while (std::isdigit(static_cast<unsigned char>(peek()))) advance();
   }
 
-  std::string text = source.substr(start, current - start);
-  double value = std::stod(text);
-  addToken(TokenType::NUMBER, value);
+  if (peek() == 'e' || peek() == 'E') {
+    advance();
+    if (peek() == '-' || peek() == '+') advance();
+    if (!std::isdigit(static_cast<unsigned char>(peek()))) {
+      throw RuntimeError("Missing exponent", line);
+    }
+    while (std::isdigit(static_cast<unsigned char>(peek()))) advance();
+  }
+
+  try {
+    addToken(TokenType::NUMBER, std::stod(source.substr(start, current - start)));
+  } catch (const std::out_of_range&) {
+    throw RuntimeError("Number out of range", line);
+  }
 }
 
 void Lexer::identifier() {
-  while (std::isalnum(peek()) || peek() == '_') advance();
+  while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_') {
+    advance();
+  }
 
   std::string text = source.substr(start, current - start);
   TokenType type = TokenType::IDENTIFIER;
@@ -1196,9 +1237,9 @@ void Lexer::scanToken() {
       string();
       break;
     default:
-      if (std::isdigit(c)) {
+      if (std::isdigit(static_cast<unsigned char>(c))) {
         number();
-      } else if (std::isalpha(c) || c == '_') {
+      } else if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
         identifier();
       } else {
         throw RuntimeError("Unexpected character: " + std::string(1, c), line);
@@ -1221,6 +1262,8 @@ class Parser {
  private:
   std::vector<Token> tokens;
   int current = 0;
+  int functionDepth = 0;
+  int loopDepth = 0;
 
   bool isAtEnd() const { return peek().type == TokenType::EOF_TOKEN; }
   Token peek() const { return tokens[current]; }
@@ -1332,8 +1375,7 @@ class Parser {
   ASTPtr factor() {
     ASTPtr expr = unary();
 
-    while (match({TokenType::SLASH, TokenType::STAR, TokenType::PERCENT,
-                  TokenType::CARET})) {
+    while (match({TokenType::SLASH, TokenType::STAR, TokenType::PERCENT})) {
       Token operator_ = previous();
       ASTPtr right = unary();
       expr = std::make_shared<Binary>(expr, operator_, right);
@@ -1350,7 +1392,10 @@ class Parser {
       return std::make_shared<Unary>(operator_, right);
     }
 
-    return call();
+    ASTPtr base = call();
+    if (!match({TokenType::CARET})) return base;
+    Token op = previous();
+    return std::make_shared<Binary>(base, op, unary());
   }
 
   ASTPtr call() {
@@ -1469,7 +1514,12 @@ class Parser {
 
       consume(TokenType::RIGHT_PAREN, "Expected ')' after parameters");
 
+      const int outerLoops = loopDepth;
+      loopDepth = 0;
+      ++functionDepth;
       ASTPtr body = block();
+      --functionDepth;
+      loopDepth = outerLoops;
 
       consume(TokenType::END, "Expected 'end' after function body");
       consume(TokenType::FUNCTION, "Expected 'function' after 'end'");
@@ -1485,6 +1535,9 @@ class Parser {
     if (match({TokenType::WHILE})) return whileStatement();
     if (match({TokenType::FOR})) return forStatement();
     if (match({TokenType::RETURN})) return returnStatement();
+    if (!loopDepth && (check(TokenType::BREAK) || check(TokenType::CONTINUE))) {
+      throw RuntimeError("Loop control outside loop", peek().line);
+    }
     if (match({TokenType::BREAK})) return breakStatement();
     if (match({TokenType::CONTINUE})) return continueStatement();
 
@@ -1524,7 +1577,9 @@ class Parser {
 
   ASTPtr whileStatement() {
     ASTPtr condition = expression();
+    ++loopDepth;
     ASTPtr body = block();
+    --loopDepth;
 
     consume(TokenType::END, "Expected 'end' after while body");
     consume(TokenType::WHILE, "Expected 'while' after 'end'");
@@ -1537,7 +1592,9 @@ class Parser {
     consume(TokenType::IN, "Expected 'in' after for variable");
 
     ASTPtr iterable = expression();
+    ++loopDepth;
     ASTPtr body = block();
+    --loopDepth;
 
     consume(TokenType::END, "Expected 'end' after for body");
     consume(TokenType::FOR, "Expected 'for' after 'end'");
@@ -1547,7 +1604,11 @@ class Parser {
 
   ASTPtr returnStatement() {
     ASTPtr value = nullptr;
-    if (!check(TokenType::END) && !check(TokenType::EOF_TOKEN)) {
+    if (!functionDepth) {
+      throw RuntimeError("Return outside function", previous().line);
+    }
+    if (!isAtEnd() && peek().line == previous().line && !check(TokenType::END) &&
+        !check(TokenType::ELSE)) {
       value = expression();
     }
     return std::make_shared<Return>(value);
@@ -1584,6 +1645,12 @@ class Parser {
 Interpreter::Interpreter() {
   global_env = std::make_shared<Environment>();
   input_stream = nullptr;
+}
+
+Interpreter::~Interpreter() {
+  for (auto& reference : global_env->state->closures) {
+    if (auto function = reference.lock()) function->closure.reset();
+  }
 }
 
 void Interpreter::defineNativeFunctions() {}
@@ -1639,6 +1706,12 @@ bool Interpreter::interpret(const std::string& source, std::istream& input,
 bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
                             std::ostream& output) {
   try {
+    struct OutputScope {
+      ExecutionState& state;
+      std::ostream* previous;
+      ~OutputScope() { state.output = previous; }
+    } scope{*global_env->state, global_env->state->output};
+    global_env->state->output = &output;
     global_env->define("print",
                        std::make_shared<Value>(std::make_shared<FunctionValue>(
                            [](const std::vector<ValuePtr>& args,
@@ -1666,7 +1739,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "len",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("len() takes exactly one argument", 0);
 
@@ -1690,7 +1763,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
     global_env->define(
         "abs", std::make_shared<Value>(std::make_shared<FunctionValue>(
                    [](const std::vector<ValuePtr>& args,
-                      std::ostream& out) -> ValuePtr {
+                      std::ostream&) -> ValuePtr {
                      if (args.size() != 1)
                        throw RuntimeError("abs() takes exactly one argument",
                                           0);
@@ -1711,7 +1784,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "ceil",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("ceil() takes exactly one argument", 0);
 
@@ -1731,7 +1804,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "floor",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("floor() takes exactly one argument", 0);
 
@@ -1751,48 +1824,20 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "round",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("round() takes exactly one argument", 0);
 
               return std::visit(
                   overload{
                       [](double d) -> ValuePtr {
-                        if (d >= 0) {
-                          double integral_part = std::floor(d);
-                          double fractional_part = d - integral_part;
-
-                          if (fractional_part < 0.5) {
-                            return std::make_shared<Value>(integral_part);
-                          } else if (fractional_part > 0.5) {
-                            return std::make_shared<Value>(integral_part + 1.0);
-                          } else {
-                            int int_part = static_cast<int>(integral_part);
-                            if (int_part % 2 == 0) {
-                              return std::make_shared<Value>(integral_part);
-                            } else {
-                              return std::make_shared<Value>(integral_part +
-                                                             1.0);
-                            }
-                          }
-                        } else {
-                          double integral_part = std::ceil(d);
-                          double fractional_part = d - integral_part;
-
-                          if (fractional_part > -0.5) {
-                            return std::make_shared<Value>(integral_part);
-                          } else if (fractional_part < -0.5) {
-                            return std::make_shared<Value>(integral_part - 1.0);
-                          } else {
-                            int int_part = static_cast<int>(integral_part);
-                            if (int_part % 2 == 0) {
-                              return std::make_shared<Value>(integral_part);
-                            } else {
-                              return std::make_shared<Value>(integral_part -
-                                                             1.0);
-                            }
-                          }
+                        double integral;
+                        const double fraction = std::modf(d, &integral);
+                        if (std::abs(fraction) == 0.5 &&
+                            std::fmod(integral, 2.0) == 0) {
+                          return std::make_shared<Value>(integral);
                         }
+                        return std::make_shared<Value>(std::round(d));
                       },
                       [](const auto&) -> ValuePtr {
                         throw RuntimeError("round() argument must be a number",
@@ -1806,7 +1851,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "sqrt",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("sqrt() takes exactly one argument", 0);
 
@@ -1825,14 +1870,14 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
     global_env->define(
         "rnd", std::make_shared<Value>(std::make_shared<FunctionValue>(
                    [](const std::vector<ValuePtr>& args,
-                      std::ostream& out) -> ValuePtr {
+                      std::ostream&) -> ValuePtr {
                      if (args.size() != 1)
                        throw RuntimeError("rnd() takes exactly one argument",
                                           0);
 
                      return std::visit(
                          overload{[](double d) -> ValuePtr {
-                                    int n = static_cast<int>(d);
+                                    int n = checkedInteger(d);
                                     if (n <= 0)
                                       throw RuntimeError(
                                           "rnd() argument must be positive", 0);
@@ -1856,18 +1901,19 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "parse_num",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("parse_num() takes exactly one argument", 0);
 
               return std::visit(
                   overload{[](const std::string& s) -> ValuePtr {
-                             try {
-                               double value = std::stod(s);
+                             std::istringstream input(s);
+                             double value;
+                             if ((input >> value) && std::isfinite(value) &&
+                                 (input >> std::ws).eof()) {
                                return std::make_shared<Value>(value);
-                             } catch (...) {
-                               return std::make_shared<Value>(std::monostate{});
                              }
+                             return std::make_shared<Value>(std::monostate{});
                            },
                            [](const auto&) -> ValuePtr {
                              throw RuntimeError(
@@ -1881,7 +1927,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "to_string",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("to_string() takes exactly one argument", 0);
 
@@ -1893,7 +1939,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "lower",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("lower() takes exactly one argument", 0);
 
@@ -1901,7 +1947,9 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
                   overload{[](const std::string& s) -> ValuePtr {
                              std::string result = s;
                              std::transform(result.begin(), result.end(),
-                                            result.begin(), ::tolower);
+                                            result.begin(), [](unsigned char c) {
+                                   return std::tolower(c);
+                                 });
                              return std::make_shared<Value>(result);
                            },
                            [](const auto&) -> ValuePtr {
@@ -1916,7 +1964,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "upper",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("upper() takes exactly one argument", 0);
 
@@ -1924,7 +1972,9 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
                   overload{[](const std::string& s) -> ValuePtr {
                              std::string result = s;
                              std::transform(result.begin(), result.end(),
-                                            result.begin(), ::toupper);
+                                            result.begin(), [](unsigned char c) {
+                                   return std::toupper(c);
+                                 });
                              return std::make_shared<Value>(result);
                            },
                            [](const auto&) -> ValuePtr {
@@ -1939,7 +1989,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "split",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 2)
                 throw RuntimeError("split() takes exactly two arguments", 0);
 
@@ -1992,7 +2042,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "join",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 2)
                 throw RuntimeError("join() takes exactly two arguments", 0);
 
@@ -2027,7 +2077,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "replace",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 3)
                 throw RuntimeError("replace() takes exactly three arguments",
                                    0);
@@ -2076,7 +2126,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "push",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 2)
                 throw RuntimeError("push() takes exactly two arguments", 0);
 
@@ -2097,7 +2147,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "pop",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("pop() takes exactly one argument", 0);
 
@@ -2121,7 +2171,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "insert",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 3)
                 throw RuntimeError("insert() takes exactly three arguments", 0);
 
@@ -2134,7 +2184,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
                   *args[0]);
 
               int index = std::visit(
-                  overload{[](double d) -> int { return static_cast<int>(d); },
+                  overload{[](double d) -> int { return checkedInteger(d); },
                            [](const auto&) -> int {
                              throw RuntimeError(
                                  "insert() second argument must be a number",
@@ -2154,7 +2204,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "remove",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 2)
                 throw RuntimeError("remove() takes exactly two arguments", 0);
 
@@ -2167,7 +2217,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
                   *args[0]);
 
               int index = std::visit(
-                  overload{[](double d) -> int { return static_cast<int>(d); },
+                  overload{[](double d) -> int { return checkedInteger(d); },
                            [](const auto&) -> int {
                              throw RuntimeError(
                                  "remove() second argument must be a number",
@@ -2188,28 +2238,28 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "sort",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() != 1)
                 throw RuntimeError("sort() takes exactly one argument", 0);
 
               return std::visit(
                   overload{
                       [](ListType& list) -> ValuePtr {
-                        std::sort(list.begin(), list.end(),
-                                  [](const ValuePtr& a, const ValuePtr& b) {
-                                    return std::visit(
-                                        overload{[](double a, double b) {
-                                                   return a < b;
-                                                 },
-                                                 [](const std::string& a,
-                                                    const std::string& b) {
-                                                   return a < b;
-                                                 },
-                                                 [](const auto&, const auto&) {
-                                                   return false;
-                                                 }},
-                                        *a, *b);
-                                  });
+                        std::stable_sort(
+                            list.begin(), list.end(),
+                            [](const ValuePtr& a, const ValuePtr& b) {
+                              if (a->index() != b->index()) {
+                                return a->index() < b->index();
+                              }
+                              if (auto x = std::get_if<double>(a.get())) {
+                                const auto y = std::get<double>(*b);
+                                return std::isnan(y) ? !std::isnan(*x) : *x < y;
+                              }
+                              if (auto x = std::get_if<std::string>(a.get())) {
+                                return *x < std::get<std::string>(*b);
+                              }
+                              return false;
+                            });
                         return std::make_shared<Value>(std::monostate{});
                       },
                       [](const auto&) -> ValuePtr {
@@ -2221,20 +2271,25 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
 
     global_env->define(
         "stacktrace", std::make_shared<Value>(std::make_shared<FunctionValue>(
-                          [](const std::vector<ValuePtr>& args,
-                             std::ostream& out) -> ValuePtr {
+                          [this](const std::vector<ValuePtr>& args,
+                             std::ostream&) -> ValuePtr {
                             if (args.size() != 0)
                               throw RuntimeError(
                                   "stacktrace() takes no arguments", 0);
 
-                            return std::make_shared<Value>(std::string("main"));
+                            std::string trace;
+                            for (const auto& frame : global_env->state->frames) {
+                              if (!trace.empty()) trace += " -> ";
+                              trace += frame;
+                            }
+                            return std::make_shared<Value>(std::move(trace));
                           },
                           output)));
 
     global_env->define(
         "read", std::make_shared<Value>(std::make_shared<FunctionValue>(
                     [&](const std::vector<ValuePtr>& args,
-                        std::ostream& out) -> ValuePtr {
+                        std::ostream&) -> ValuePtr {
                       if (args.size() != 0)
                         throw RuntimeError("read() takes no arguments", 0);
 
@@ -2256,7 +2311,7 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
         "range",
         std::make_shared<Value>(std::make_shared<FunctionValue>(
             [](const std::vector<ValuePtr>& args,
-               std::ostream& out) -> ValuePtr {
+               std::ostream&) -> ValuePtr {
               if (args.size() < 1 || args.size() > 3)
                 throw RuntimeError("range() takes 1, 2, or 3 arguments", 0);
 
@@ -2312,21 +2367,20 @@ bool Interpreter::interpret(const std::vector<ASTPtr>& statements,
                     *args[2]);
               }
 
-              if (step == 0)
-                throw RuntimeError("range() step cannot be zero", 0);
-
-              ListType result;
-              if (step > 0) {
-                for (double i = start; i < end; i += step) {
-                  result.push_back(std::make_shared<Value>(i));
-                }
-              } else {
-                for (double i = start; i > end; i += step) {
-                  result.push_back(std::make_shared<Value>(i));
-                }
+              if (!std::isfinite(start) || !std::isfinite(end) ||
+                  !std::isfinite(step) || step == 0) {
+                throw RuntimeError("Invalid range bounds or step", 0);
               }
 
-              return std::make_shared<Value>(result);
+              ListType result;
+              for (double i = start; step > 0 ? i < end : i > end; i += step) {
+                if (i + step == i) {
+                  throw RuntimeError("Step too small to advance range", 0);
+                }
+                result.push_back(std::make_shared<Value>(i));
+              }
+
+              return std::make_shared<Value>(std::move(result));
             },
             output)));
 

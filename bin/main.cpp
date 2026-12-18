@@ -2,7 +2,8 @@
 
 #include <fstream>
 #include <iostream>
-#include <sstream>
+#include <iterator>
+#include <string>
 
 int main(int argc, char** argv) {
   if (argc == 2) {
@@ -12,8 +13,9 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    bool success = interpreter::interpret(file, std::cout);
-    file.close();
+    const std::string source(std::istreambuf_iterator<char>{file}, {});
+    interpreter::Interpreter runtime;
+    bool success = runtime.interpret(source, std::cin, std::cout);
 
     if (!success) {
       std::cerr << "Error: Failed to interpret file" << std::endl;

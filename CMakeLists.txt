@@ -16,6 +16,7 @@ if(BUILD_TESTING)
         lib/interpreter.cpp
         tests/list_test.cpp
         tests/operators_test.cpp
+        tests/regression_test.cpp
         tests/scope_test.cpp
         tests/stdlib_test.cpp
         tests/string_test.cpp
@@ -23,4 +24,7 @@ if(BUILD_TESTING)
     target_include_directories(unit_tests PRIVATE . lib)
     target_link_libraries(unit_tests PRIVATE GTest::gtest_main)
     add_test(NAME unit_tests COMMAND unit_tests)
+    add_test(NAME script_input COMMAND ${CMAKE_COMMAND}
+        -DRUNNER=$<TARGET_FILE:itmoscript>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/read.cmake)
 endif()

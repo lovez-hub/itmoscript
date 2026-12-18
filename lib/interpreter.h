@@ -1,3 +1,5 @@
+#pragma once
+
 #include <concepts>
 #include <functional>
 #include <iostream>
@@ -190,12 +192,20 @@ class Token {
         int line);
 };
 
+struct ExecutionState {
+  std::ostream* output = nullptr;
+  std::vector<std::string> frames{"main"};
+  std::vector<std::weak_ptr<FunctionValue>> closures;
+};
+
 class Environment {
  private:
   std::map<std::string, ValuePtr> values;
   EnvironmentPtr enclosing;
 
  public:
+  std::shared_ptr<ExecutionState> state;
+
   Environment();
   explicit Environment(EnvironmentPtr enclosing);
 
@@ -287,6 +297,7 @@ class Interpreter {
 
  public:
   Interpreter();
+  ~Interpreter();
   bool interpret(std::istream& input, std::ostream& output);
   bool interpret(const std::vector<ASTPtr>& statements, std::ostream& output);
   bool interpret(const std::string& source, std::istream& input,
